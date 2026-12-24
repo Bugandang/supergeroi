@@ -1,0 +1,7 @@
+{
+  "name": "supergeroi-arena-tests",
+  "private": true,
+  "type": "module",
+  "scripts": { "test": "node arena-test.mjs" },
+  "devDependencies": { "playwright": "1.66.1" }
+}
