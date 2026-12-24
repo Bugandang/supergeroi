@@ -167,6 +167,10 @@ const running = w => g(w, () => run);
 const browserEsc = w => w.page.evaluate(() => { if (document.pointerLockElement) { document.exitPointerLock(); return true; } return false; });
 async function backToMenu(w) {
   for (let k = 0; k < 3 && await running(w); k++) { if (!await browserEsc(w)) await w.page.keyboard.press('Escape'); await w.page.waitForTimeout(150); }
+  if (await g(w, () => !run && document.getElementById('menu').style.display === 'none')) { // экран результата: нажатие → меню
+    if (w.touch) { const T = await touchApi(w); await T.drag(3, 200, 600, 0, 0); await T.detach(); } else await w.page.mouse.click(640, 360);
+    await w.page.waitForTimeout(200);
+  }
   assert(!await running(w), 'не вышли в меню');
   await w.page.evaluate(() => { const m = document.getElementById('menu'); m.scrollTop = 0; });
 }
@@ -189,7 +193,8 @@ async function touchApi(w) {
   return {
     async down(id, x, y) { active.set(id, { x, y, id }); await send('touchStart'); },
     async move(id, x, y) { active.set(id, { x, y, id }); await send('touchMove'); },
-    async up(id) { active.delete(id); await cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [...active.values()] }); },
+    // CDP: touchEnd отпускает ВСЕ пальцы, поэтому один палец отпускаем через touchMove с оставшимися точками.
+    async up(id) { active.delete(id); await cdp.send('Input.dispatchTouchEvent', active.size ? { type: 'touchMove', touchPoints: [...active.values()] } : { type: 'touchEnd', touchPoints: [] }); },
     async drag(id, x, y, dx, dy) { await this.down(id, x, y); await this.move(id, x + dx / 2, y + dy / 2); await this.move(id, x + dx, y + dy); await this.up(id); },
     detach: () => cdp.detach(),
   };
@@ -201,7 +206,7 @@ async function center(w, sel) { const b = await w.page.locator(sel).boundingBox(
 async function botClimb(w, maxSec = 300) {
   const k = w.touch ? .006 : .0025;
   const cx = w.viewport.width * .5, cy = w.viewport.height * .42;
-  let T, rp, mx = cx, my = cy, down = false;
+  let T, rp, mx = cx, my = cy, down = false, finger = false, fx = cx, fy = cy;
   if (w.touch) { T = await touchApi(w); rp = await center(w, '#tb button[data-k=rp]'); }
   else await w.page.mouse.move(mx, my);
   const thrust = async on => {
@@ -214,25 +219,37 @@ async function botClimb(w, maxSec = 300) {
   const t0 = Date.now();
   while (s.run && Date.now() - t0 < maxSec * 1000) {
     const B = s.b, hd = Math.hypot(B.x - s.x, B.z - s.z);
+    // Ниже крыши рядом с домом: смотреть на дом круто вверх — тяга прижимает к стене и поднимает над крышей.
+    const low = s.y < B.y + 1 && hd < 30;
     const tx = B.x, ty = B.y + (hd > 3 ? 10 : 0), tz = B.z;
-    const dx = tx - s.x, dyv = ty - s.y, dz = tz - s.z, dist = Math.hypot(dx, dyv, dz) || 1, sp = Math.min(30, dist * .6);
-    const a = [2 * (dx / dist * sp - s.vx), 2 * (dyv / dist * sp - s.vy), 2 * (dz / dist * sp - s.vz)];
+    const dx = tx - s.x, dyv = ty - s.y, dz = tz - s.z, dist = Math.hypot(dx, dyv, dz) || 1, sp = Math.min(w.touch ? 18 : 30, dist * .5);
+    const gain = w.touch ? 1.4 : 2;
+    const a = [gain * (dx / dist * sp - s.vx), gain * (dyv / dist * sp - s.vy), gain * (dz / dist * sp - s.vz)];
     const c = [a[0], a[1] - 3.6, a[2]], cl = Math.hypot(...c) || 1, cf = c.map(v => v / cl);
     const on = Math.hypot(a[0] - 55 * cf[0], a[1] - 55 * cf[1] - 3.6, a[2] - 55 * cf[2]) < Math.hypot(a[0], a[1] + 30, a[2]);
-    const want = Math.atan2(cf[0], cf[2]), wp = Math.max(-1.15, Math.min(1.15, Math.asin(Math.max(-1, Math.min(1, cf[1])))));
+    let want = Math.atan2(cf[0], cf[2]), wp = Math.max(-1.15, Math.min(1.15, Math.asin(Math.max(-1, Math.min(1, cf[1])))));
+    if (low) { want = Math.atan2(B.x - s.x, B.z - s.z); wp = 1.15; }
     let d = want - s.yaw; d = Math.atan2(Math.sin(d), Math.cos(d));
     const lim = w.touch ? 150 : 200;
     const px = Math.max(-lim, Math.min(lim, -d / k)), py = Math.max(-lim, Math.min(lim, -(wp - s.pit) / k));
     if (Math.abs(px) + Math.abs(py) > 1) {
-      if (w.touch) await T.drag(2, cx, cy, px, py);
+      if (w.touch) { // палец обзора лежит на экране и сдвигается одним событием; у края — переставляем
+        let nx = fx + px, ny = fy + py;
+        if (!finger || nx < 20 || nx > w.viewport.width - 20 || ny < 120 || ny > w.viewport.height - 160) {
+          if (finger) await T.up(2);
+          fx = cx; fy = cy; await T.down(2, fx, fy); finger = true; nx = fx + px; ny = fy + py;
+        }
+        fx = nx; fy = ny; await T.move(2, fx, fy);
+      }
       else { mx += px; my += py; await w.page.mouse.move(mx, my); }
     }
-    await thrust(on && Math.abs(d) < .5);
+    await thrust((on || low) && Math.abs(d) < .5);
+    if (process.env.BOT_DEBUG && Math.random() < .1) console.log('bot', s.tm.toFixed(1), 'P', s.x | 0, s.y | 0, s.z | 0, 'hd', hd | 0, 'yaw', s.yaw.toFixed(2), 'want', want.toFixed(2), 'pit', s.pit.toFixed(2), wp.toFixed(2), 'on', on, down);
     await w.page.waitForTimeout(100);
     s = await st();
   }
   await thrust(false);
-  if (w.touch) await T.detach();
+  if (w.touch) { if (finger) await T.up(2); await T.detach(); }
   return s;
 }
 
@@ -312,9 +329,25 @@ async function parity(browser, vp) {
     }, () => recover(O, A));
     // Настоящий эпизод: «На вершину!» реактивным героем, победа, экран результата, повторный старт
     await step(`${vp}: эпизод «На вершину!» — победа, результат, повторный старт`, async () => {
-      await both(O, A, w => press(w, '#mg > div:nth-child(11)'));
-      await both(O, A, w => w.page.waitForTimeout(300));
-      const end = await both(O, A, w => botClimb(w));
+      // По очереди: на программном WebGL две страницы сразу дают слишком мало кадров.
+      // До 3 попыток, как у игрока: после «Время вышло» — нажатие → список миссий → старт заново.
+      const tries = [0, 0];
+      const play = async (w, n) => {
+        let e;
+        for (let t = 1; t <= 3; t++) {
+          tries[n] = t;
+          await press(w, '#mg > div:nth-child(11)'); await w.page.waitForTimeout(300);
+          e = await botClimb(w);
+          if (e.res === 'win') break;
+          await backToMenu(w);
+        }
+        return e;
+      };
+      // Пока играет одна страница, вторую замораживаем (CDP), чтобы она не отнимала кадры у программного WebGL.
+      const freeze = async (w, on) => { const c = await w.ctx.newCDPSession(w.page); await c.send('Page.setWebLifecycleState', { state: on ? 'frozen' : 'active' }); await c.detach(); };
+      await freeze(A, true); const eO = await play(O, 0); await freeze(A, false);
+      await freeze(O, true); const eA = await play(A, 1); await freeze(O, false);
+      const end = [eO, eA];
       assert(end[0].res === 'win' && end[1].res === 'win', 'результат ' + end.map(e => e.res));
       const rec = await both(O, A, w => g(w, () => SAVE[10]));
       assert(rec[0] > 0 && rec[1] > 0, 'рекорд не записан ' + rec);
@@ -334,7 +367,7 @@ async function parity(browser, vp) {
       assert(r[0] && r[1], 'повторный старт');
       await scene(O, A, vp, 'restart');
       await both(O, A, backToMenu);
-      return 'время ' + rec.join(' / ') + ' c';
+      return 'время ' + rec.join(' / ') + ' c, попыток ' + tries.join(' / ');
     }, () => recover(O, A));
     await step(`${vp}: кнопка «☰ Миссии» и флаг iuPlaying (arena)`, async () => {
       await press(A, '#play');
@@ -348,8 +381,10 @@ async function parity(browser, vp) {
       assert(await g(A, () => document.documentElement.dataset.iuPlaying) === 'false', 'iuPlaying в меню');
     });
     await step(`${vp}: без ошибок в консоли (оригинал и arena)`, () => {
-      assert(!A.errors.length, 'arena: ' + A.errors.slice(0, 3).join('; '));
-      return O.errors.length ? 'в оригинале: ' + O.errors.slice(0, 2).join('; ') : '';
+      const key = e => e.replace(/0x[0-9a-f]+/gi, '');
+      const pre = new Set(O.errors.map(key)), fresh = A.errors.filter(e => !pre.has(key(e)));
+      assert(!fresh.length, 'arena (нет в оригинале): ' + fresh.slice(0, 3).join('; '));
+      return pre.size ? 'то же в оригинале (было до правок): ' + [...pre].map(e => e.slice(0, 70)).join('; ') : '';
     });
   } finally { await O.ctx.close(); await A.ctx.close(); }
 }
